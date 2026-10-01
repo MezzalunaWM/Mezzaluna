@@ -9,6 +9,7 @@ const wlr = @import("wlroots");
 const xkb = @import("xkbcommon");
 
 const View = @import("View.zig");
+const Root = @import("Root.zig");
 const Seat = @import("Seat.zig");
 const utils = @import("utils.zig");
 const Mousemap = @import("lua/Input.zig").MousemapData;
@@ -101,25 +102,29 @@ pub fn processCursorMotion(
 
     if (self.seat.active_constraint) |active_constraint| {
         // get the view from the constrained surface
-        const view = View.fromSurface(active_constraint.constraint.surface);
-        if (view) |v| if (self.seat.focused_surface) |fs| if (fs == .view and v == fs.view) {
-            const sx = self.wlr_cursor.x - @as(f64, @floatFromInt(v.current.geometry.x)) - @as(f64, @floatFromInt(v.border_width));
-            const sy = self.wlr_cursor.y - @as(f64, @floatFromInt(v.current.geometry.y)) - @as(f64, @floatFromInt(v.border_width));
-            var x_out: f64 = 0;
-            var y_out: f64 = 0;
+        if (Root.toplevelFromSurface(active_constraint.constraint.surface)) |top| switch (top) {
+            .view => |v| {
+                if (self.seat.focused_surface) |fs| if (fs == .view and v == fs.view) {
+                    const sx = self.wlr_cursor.x - @as(f64, @floatFromInt(v.current.geometry.x)) - @as(f64, @floatFromInt(v.border_width));
+                    const sy = self.wlr_cursor.y - @as(f64, @floatFromInt(v.current.geometry.y)) - @as(f64, @floatFromInt(v.border_width));
+                    var x_out: f64 = 0;
+                    var y_out: f64 = 0;
 
-            if (wlr.region.confine(
-                &active_constraint.constraint.region,
-                sx,
-                sy,
-                sx + delta_x,
-                sy + delta_y,
-                &x_out,
-                &y_out
-            )) {
-                dx = x_out - sx;
-                dy = y_out - sy;
-            }
+                    if (wlr.region.confine(
+                        &active_constraint.constraint.region,
+                        sx,
+                        sy,
+                        sx + delta_x,
+                        sy + delta_y,
+                        &x_out,
+                        &y_out
+                    )) {
+                        dx = x_out - sx;
+                        dy = y_out - sy;
+                    }
+                };
+            },
+            else => @panic("TODO"),
         };
     }
 
@@ -175,18 +180,29 @@ pub fn processCursorMotion(
     std.debug.assert(output != null);
 
     const surfaceAtResult = output.?.surfaceAt(self.wlr_cursor.x, self.wlr_cursor.y);
-    if (surfaceAtResult) |surface| {
-        if (surface.surface_snd.* == .view_surface) {
-            server.events.exec("ViewPointerMotion", .{
-                surface.surface_snd.view_surface.id,
-                @as(c_int, @intFromFloat(self.wlr_cursor.x)),
-                @as(c_int, @intFromFloat(self.wlr_cursor.y)),
-                self.seat.id(),
-            }, "After the cursor moves, but before anyone is told about it.");
-        }
+    if (surfaceAtResult) |surface_result| {
+        if (Root.toplevelFromSurface(surface_result.surface)) |top| switch (top) {
+            .view => |v| {
+                server.events.exec("ViewPointerMotion", .{
+                    v.id,
+                    @as(c_int, @intFromFloat(self.wlr_cursor.x)),
+                    @as(c_int, @intFromFloat(self.wlr_cursor.y)),
+                    self.seat.id(),
+                }, "After the cursor moves, but before anyone is told about it.");
+            },
+            else => @panic("TODO"),
+        };
 
-        self.seat.wlr_seat.pointerNotifyEnter(surface.surface, surface.sx, surface.sy);
-        self.seat.wlr_seat.pointerNotifyMotion(time_msec, surface.sx, surface.sy);
+        self.seat.wlr_seat.pointerNotifyEnter(
+            surface_result.surface,
+            surface_result.sx,
+            surface_result.sy
+        );
+        self.seat.wlr_seat.pointerNotifyMotion(
+            time_msec,
+            surface_result.sx,
+            surface_result.sy
+        );
     } else {
         self.seat.wlr_seat.pointerClearFocus();
         self.wlr_cursor.setXcursor(self.x_cursor_manager, "default");

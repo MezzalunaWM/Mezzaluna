@@ -10,7 +10,6 @@ const Server = @import("Server.zig");
 const Root = @import("Root.zig");
 const View = @import("View.zig");
 const LayerSurface = @import("LayerSurface.zig");
-const SceneNode = @import("SceneNode.zig");
 
 const gpa = &@import("main.zig").gpa;
 const server = &@import("main.zig").server;
@@ -21,8 +20,8 @@ fullscreens: std.ArrayList(*View),
 
 wlr_output: *wlr.Output,
 scene_output: *wlr.SceneOutput,
-output_snd: SceneNode.Data,
 non_exclusive_area: wlr.Box,
+link: wl.list.Link,
 
 layers: struct {
     background: *wlr.SceneTree,
@@ -30,14 +29,6 @@ layers: struct {
     content: *wlr.SceneTree,
     top: *wlr.SceneTree,
     overlay: *wlr.SceneTree,
-},
-
-layers_snd: struct {
-    background: SceneNode.Data,
-    bottom: SceneNode.Data,
-    content: SceneNode.Data,
-    top: SceneNode.Data,
-    overlay: SceneNode.Data,
 },
 
 frame: wl.Listener(*wlr.Output) = .init(handleFrame),
@@ -61,9 +52,9 @@ pub fn init(wlr_output: *wlr.Output) ?*Output {
         .wlr_output = wlr_output,
         .fullscreens = std.ArrayList(*View).initCapacity(gpa.*, 8) catch utils.oomPanic(),
         .non_exclusive_area = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+        .link = undefined,
 
         .scene_output = try server.root.scene.createSceneOutput(wlr_output),
-        .output_snd = .{ .output = self },
 
         .layers = .{
             .background = try self.scene_output.scene.tree.createSceneTree(),
@@ -72,35 +63,18 @@ pub fn init(wlr_output: *wlr.Output) ?*Output {
             .top = try self.scene_output.scene.tree.createSceneTree(),
             .overlay = try self.scene_output.scene.tree.createSceneTree(),
         },
-
-        .layers_snd = .{
-            .background = .{ .output_layer = self.layers.background },
-            .bottom = .{ .output_layer = self.layers.bottom },
-            .content = .{ .output_layer = self.layers.content },
-            .top = .{ .output_layer = self.layers.top },
-            .overlay = .{ .output_layer = self.layers.overlay },
-        },
     };
 
     self.wlr_output.data = self;
-    self.scene_output.scene.tree.node.data = &self.output_snd;
 
     wlr_output.events.frame.add(&self.frame);
     wlr_output.events.destroy.add(&self.destroy);
     wlr_output.events.request_state.add(&self.request_state);
 
-    self.layers.background.node.data = &self.layers_snd.background;
-    self.layers.bottom.node.data = &self.layers_snd.bottom;
-    self.layers.content.node.data = &self.layers_snd.content;
-    self.layers.top.node.data = &self.layers_snd.top;
-    self.layers.overlay.node.data = &self.layers_snd.overlay;
-
     var state = wlr.Output.State.init();
     defer state.finish();
 
-    if (wlr_output.preferredMode()) |mode| 
-        state.setMode(mode);
-
+    if (wlr_output.preferredMode()) |mode| state.setMode(mode);
     state.setEnabled(true);
 
     if (!wlr_output.commitState(&state)) {
@@ -130,7 +104,6 @@ pub fn setFocused(self: *Output) void {
 }
 
 const SurfaceAtResult = struct {
-    surface_snd: *SceneNode.Data,
     surface: *wlr.Surface,
     sx: f64,
     sy: f64,
@@ -156,31 +129,7 @@ pub fn surfaceAt(self: *Output, lx: f64, ly: f64) ?SurfaceAtResult {
             continue;
         };
 
-        const snd: *SceneNode.Data = .fromSurface(surface);
-        return SurfaceAtResult{
-            .surface = surface,
-            .surface_snd = snd,
-            .sx = sx,
-            .sy = sy
-        };
-
-        // NOTE: I dont think we need to crawl up, but leaving this here just in case
-        // while(node.? != &self.scene_output.scene.tree) {
-        //     node = if (node.?.parent) |p| &p.node else continue;
-        //
-        //     const snd: *SceneNode.Data = .fromSceneNode(node);
-        //     switch (snd.*) {
-        //         .layer_surface, .view => {
-        //             return .{
-        //                 .scene_node_data = snd,
-        //                 .surface = surface,
-        //                 .sx = sx,
-        //                 .sy = sy,
-        //             };
-        //         },
-        //         else => continue
-        //     }
-        // }
+        return .{ .surface = surface, .sx = sx, .sy = sy };
     }
 
     return null;
@@ -250,41 +199,33 @@ pub fn arrangeLayers(self: *Output) void {
     self.wlr_output.effectiveResolution(&full_box.width, &full_box.height);
     self.non_exclusive_area = full_box;
 
-    inline for (@typeInfo(zwlr.LayerShellV1.Layer).@"enum".fields) |comptime_layer| {
-        const layer: *wlr.SceneTree = @field(self.layers, comptime_layer.name);
-        var it: SceneNode.Iterator(.{ .safe = true }) = .fromSceneTree(layer);
+    var it = server.layer_surfaces.iterator(.forward);
+    while (it.next()) |layer_surface| {
+        // TEST: should we set the layersurface to the correct output?
+        if (layer_surface.getOutput().wlr_output != self.wlr_output) continue;
 
-        while (it.next()) |data| {
-            if(data.* != .layer_surface) continue;
+        if (!layer_surface.wlr_layer_surface.initialized) continue;
 
-            const layer_surface: *LayerSurface = data.layer_surface;
+        // TEST: river seems to try and prevent clients from taking an
+        // exclusive size greater than half the screen by killing them. Do we
+        // need to? Clients can do quite a bit of nasty stuff and taking
+        // exclusive focus isn't even that bad.
 
-            // TEST: should we set the layersurface to the correct output?
-            if (layer_surface.getOutput().wlr_output != self.wlr_output) continue;
+        layer_surface.scene_layer_surface.configure(
+        &full_box,
+        &self.non_exclusive_area
+    );
 
-            if (!layer_surface.wlr_layer_surface.initialized) continue;
-
-            // TEST: river seems to try and prevent clients from taking an
-            // exclusive size greater than half the screen by killing them. Do we
-            // need to? Clients can do quite a bit of nasty stuff and taking
-            // exclusive focus isn't even that bad.
-
-            layer_surface.scene_layer_surface.configure(
-                &full_box,
-                &self.non_exclusive_area
-            );
-
-            // set the position of the new layersurface relative to the output
-            // it belongs to
-            const x = layer_surface.getOutput().scene_output.x;
-            const y = layer_surface.getOutput().scene_output.y;
-            layer_surface.scene_layer_surface.tree.node.setPosition(x, y);
-            layer_surface.scene_layer_surface.tree.node.subsurfaceTreeSetClip(&.{
-                .x = 0,
-                .y = 0,
-                .width = layer_surface.getOutput().wlr_output.width,
-                .height = layer_surface.getOutput().wlr_output.height,
-            });
-        }
+        // set the position of the new layersurface relative to the output
+        // it belongs to
+        const x = layer_surface.getOutput().scene_output.x;
+        const y = layer_surface.getOutput().scene_output.y;
+        layer_surface.scene_layer_surface.tree.node.setPosition(x, y);
+        layer_surface.scene_layer_surface.tree.node.subsurfaceTreeSetClip(&.{
+            .x = 0,
+            .y = 0,
+            .width = layer_surface.getOutput().wlr_output.width,
+            .height = layer_surface.getOutput().wlr_output.height,
+        });
     }
 }

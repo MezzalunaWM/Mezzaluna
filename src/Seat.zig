@@ -18,7 +18,6 @@ const Output = @import("Output.zig");
 const Input = @import("lua/Input.zig");
 const PointerConstraint = @import("PointerConstraint.zig");
 const InputDevice = @import("input_device.zig").InputDevice;
-const SceneNodeData = @import("SceneNode.zig").Data;
 
 const server = &@import("main.zig").server;
 const gpa = &@import("main.zig").gpa;

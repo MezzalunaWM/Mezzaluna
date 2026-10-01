@@ -6,15 +6,14 @@ const wl = @import("wayland").server.wl;
 
 const utils = @import("utils.zig");
 const Output = @import("Output.zig");
-const SceneNode = @import("SceneNode.zig");
 
 const gpa = &@import("main.zig").gpa;
 const server = &@import("main.zig").server;
 const log = std.log.scoped(.LayerSurface);
 
-layer_surface_snd: SceneNode.Data,
 wlr_layer_surface: *wlr.LayerSurfaceV1,
 scene_layer_surface: *wlr.SceneLayerSurfaceV1,
+link: wl.list.Link,
 
 destroy: wl.Listener(*wlr.LayerSurfaceV1) = .init(handleDestroy),
 map: wl.Listener(void) = .init(handleMap),
@@ -31,7 +30,7 @@ pub fn init(wlr_layer_surface: *wlr.LayerSurfaceV1) *LayerSurface {
     self.* = .{
         .wlr_layer_surface = wlr_layer_surface,
         .scene_layer_surface = undefined,
-        .layer_surface_snd = .{ .layer_surface = self },
+        .link = undefined,
     };
 
     self.scene_layer_surface = blk: {
@@ -45,9 +44,7 @@ pub fn init(wlr_layer_surface: *wlr.LayerSurfaceV1) *LayerSurface {
             @tagName(wlr_layer_surface.current.layer),
         });
     };
-
-    self.wlr_layer_surface.surface.data = &self.layer_surface_snd;
-    self.scene_layer_surface.tree.node.data = &self.layer_surface_snd;
+    self.wlr_layer_surface.data = self;
 
     self.wlr_layer_surface.events.destroy.add(&self.destroy);
     self.wlr_layer_surface.surface.events.map.add(&self.map);
@@ -58,6 +55,7 @@ pub fn init(wlr_layer_surface: *wlr.LayerSurfaceV1) *LayerSurface {
 }
 
 pub fn deinit(self: *LayerSurface) void {
+    self.link.remove();
     self.destroy.link.remove();
     self.map.link.remove();
     self.unmap.link.remove();

@@ -6,6 +6,8 @@ const wl = @import("wayland").server.wl;
 
 const utils = @import("utils.zig");
 const Output = @import("Output.zig");
+const View = @import("View.zig");
+const Root = @import("Root.zig");
 
 const gpa = &@import("main.zig").gpa;
 const server = &@import("main.zig").server;
@@ -19,7 +21,7 @@ tree: *wlr.SceneTree,
 // Surface Listeners
 destroy: wl.Listener(void) = .init(handleDestroy),
 commit: wl.Listener(*wlr.Surface) = .init(handleCommit),
-new_popup: wl.Listener(*wlr.XdgPopup) = .init(handleNewPopup),
+// new_popup: wl.Listener(*wlr.XdgPopup) = .init(handleNewPopup),
 reposition: wl.Listener(void) = .init(handleReposition),
 
 pub fn init(
@@ -37,9 +39,10 @@ pub fn init(
         .tree = try parent.createSceneXdgSurface(xdg_popup.base),
     };
 
+
     xdg_popup.events.destroy.add(&self.destroy);
     xdg_popup.base.surface.events.commit.add(&self.commit);
-    xdg_popup.base.events.new_popup.add(&self.new_popup);
+    // xdg_popup.base.events.new_popup.add(&self.new_popup);
     xdg_popup.events.reposition.add(&self.reposition);
 
     return self;
@@ -50,7 +53,7 @@ fn handleDestroy(listener: *wl.Listener(void)) void {
 
     popup.destroy.link.remove();
     popup.commit.link.remove();
-    popup.new_popup.link.remove();
+    // popup.new_popup.link.remove();
     popup.reposition.link.remove();
 
     gpa.destroy(popup);
@@ -64,11 +67,29 @@ fn handleCommit(listener: *wl.Listener(*wlr.Surface), _: *wlr.Surface) void {
 }
 
 fn handleNewPopup(listener: *wl.Listener(*wlr.XdgPopup), xdg_popup: *wlr.XdgPopup) void {
-    const popup: *Popup = @fieldParentPtr("new_popup", listener);
-
-    _ = Popup.init(xdg_popup, popup.tree);
+    const self: *Popup = @fieldParentPtr("new_popup", listener);
+    _ = Popup.init(xdg_popup, self.tree.node.parent.?);
 }
 
-fn handleReposition(_: *wl.Listener(void)) void {
-    log.debug("Unimplemented Popup.handleReposition", .{});
+fn handleReposition(listener: *wl.Listener(void)) void {
+    const popup: *Popup = @fieldParentPtr("reposition", listener);
+
+    var box: wlr.Box = undefined;
+    const output: *Output = if (Root.toplevelFromSurface(popup.xdg_popup.parent.?)) |top| switch (top) {
+        .layersurface => |ls| ls.getOutput(),
+        .view => |v| v.output orelse @panic("TODO"),
+    } else @panic("TODO");
+
+    server.root.output_layout.getBox(output.wlr_output, &box);
+    box.x = popup.tree.node.x;
+    box.y = popup.tree.node.y;
+
+    var root_lx: c_int = undefined;
+    var root_ly: c_int = undefined;
+    _ = popup.tree.node.coords(&root_lx, &root_ly);
+
+    box.x -= root_lx;
+    box.y -= root_ly;
+
+    popup.xdg_popup.unconstrainFromBox(&box);
 }

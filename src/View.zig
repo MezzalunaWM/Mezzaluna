@@ -7,9 +7,7 @@ const utils = @import("utils.zig");
 
 const Popup = @import("Popup.zig");
 const Output = @import("Output.zig");
-const SceneNode = @import("SceneNode.zig");
 const options = @import("lua/options.zig");
-const Debug = @import("Debug.zig");
 
 const server = &@import("main.zig").server;
 const gpa = &@import("main.zig").gpa;
@@ -38,23 +36,16 @@ output: ?*Output,
 
 xdg_toplevel: *wlr.XdgToplevel,
 xdg_toplevel_decoration: ?*wlr.XdgToplevelDecorationV1,
+link: wl.list.Link,
 
 scene_tree: *wlr.SceneTree,
 surface_tree: *wlr.SceneTree,
 saved_surface_tree: *wlr.SceneTree,
 
-scene_tree_snd: SceneNode.Data,
-surface_tree_snd: SceneNode.Data,
-saved_tree_snd: SceneNode.Data,
-xdg_surface_snd: SceneNode.Data,
-surface_snd: SceneNode.Data,
-
 previous_geometry: wlr.Box,
 border_width: i32,
 border_color: [4]f32,
 borders: [4]*wlr.SceneRect,
-
-borders_snd: SceneNode.Data,
 
 // These three states are what (hopefully) make perfect frames possible
 // The *pending* state is state that has been queued and is waiting to be applied
@@ -97,18 +88,12 @@ pub fn init(xdg_toplevel: *wlr.XdgToplevel) *View {
         .id = @intFromPtr(xdg_toplevel),
         .focus_count = 0,
         .output = null,
+        .link = undefined,
 
         .previous_geometry = .{ .width = 0, .height = 0, .x = 0, .y = 0 },
 
         .xdg_toplevel = xdg_toplevel,
         .xdg_toplevel_decoration = null,
-
-        .scene_tree_snd = .{ .view = self },
-        .surface_tree_snd = .{ .view_surface_tree = self },
-        .saved_tree_snd = .{ .view_saved_tree = self },
-        .surface_snd = .{ .view_surface = self },
-        .xdg_surface_snd = .{ .view_xdg_surface = self },
-        .borders_snd = .{ .view_border = self },
 
         .scene_tree = try server.root.hidden_tree.createSceneTree(),
         .surface_tree = try self.scene_tree.createSceneXdgSurface(xdg_toplevel.base),
@@ -165,22 +150,14 @@ pub fn init(xdg_toplevel: *wlr.XdgToplevel) *View {
         .configure_acked = false,
         .view_timer = server.event_loop.addTimer(*View, handleViewTimer, self) catch utils.oomPanic()
     };
+    self.xdg_toplevel.base.data = self;
 
     self.saved_surface_tree.node.setEnabled(false);
 
     // Create border scene_rects
     for (self.borders, 0..) |_, i| {
         self.borders[i] = try self.scene_tree.createSceneRect(0, 0, &self.border_color);
-        self.borders[i].node.data = &self.borders_snd;
     }
-
-    // Set a bunch of scene node data to point here
-    self.scene_tree.node.data = &self.scene_tree_snd;
-    self.surface_tree.node.data = &self.surface_tree_snd;
-    self.saved_surface_tree.node.data = &self.saved_tree_snd;
-
-    self.xdg_toplevel.base.data = &self.xdg_surface_snd;
-    self.xdg_toplevel.base.surface.data = &self.surface_snd;
 
     // Add events too xdg_toplevel
     self.xdg_toplevel.events.destroy.add(&self.destroy);
@@ -458,22 +435,10 @@ pub fn applySending(self: *View) void {
         server.events.exec("ViewSetEnabledPost", .{ self.id, self.sending.?.enabled }, "A view has had it's pending enabled status applied.");
     }
 
-    if(self.sending.?.parent != self.current.parent) {
+    if (self.sending.?.parent != self.current.parent) {
         self.scene_tree.node.reparent(self.sending.?.parent);
-
-        var scene_node = &self.scene_tree.node;
-        self.output = while (true) {
-            const parent_scene_node = if (scene_node.parent) |p| &p.node else break null;
-            const parent_snd: *SceneNode.Data = .fromSceneNode(parent_scene_node);
-
-            switch (parent_snd.*) {
-                .hidden_tree, .root => break null,
-                .output => |*output| break output.*,
-                else => { scene_node = parent_scene_node; }
-            }
-        };
+        self.output = server.root.outputFromLayerTree(self.sending.?.parent);
     }
-
 
     self.current = self.sending.?;
     self.sending = null;
@@ -486,33 +451,6 @@ pub fn applySending(self: *View) void {
     self.saved_surface_tree.node.setEnabled(false);
 
     self.dropSavedSurfaceTree();
-}
-
-// TODO: Is this necessary if only used once in Cursor.zig
-pub fn fromSurface(surface: *wlr.Surface) ?*View {
-    var xdg_surface = wlr.XdgSurface.tryFromWlrSurface(surface);
-    if (xdg_surface) |xs| {
-        switch (xs.role) {
-            .toplevel => {
-                const snd: *SceneNode.Data = @ptrCast(@alignCast(xs.data));
-                return if (snd.* == .view) snd.view else null;
-            },
-            .popup => {
-                if (xs.popups.first() == null or xs.popups.first().?.parent == null) {
-                    return null;
-                }
-
-                const tmp_xdg_surface = wlr.XdgSurface.tryFromWlrSurface(
-                    xs.popups.first().?.parent.?
-                ) orelse return fromSurface(xs.popups.first().?.parent.?);
-
-                xdg_surface = tmp_xdg_surface;
-            },
-            .none => return null,
-        }
-    }
-
-    return null;
 }
 
 // --------- XdgTopLevel event handlers ---------
@@ -583,6 +521,7 @@ fn handleDestroy(listener: *wl.Listener(void)) void {
     const view: *View = @fieldParentPtr("destroy", listener);
 
     server.events.exec("ViewDestroyPre", .{ view.id }, "Just before a view is going to be destoryed.");
+    view.link.remove();
 
     // Remove decorations
     for (view.borders) |b| {
