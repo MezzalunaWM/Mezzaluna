@@ -8,7 +8,7 @@ const wl = @import("wayland").server.wl;
 const Output = @import("../Output.zig");
 const Lua = @import("Lua.zig");
 const View = @import("../View.zig");
-const SceneNode = @import("../SceneNode.zig");
+const Root = @import("../Root.zig");
 const LuaUtils = @import("LuaUtils.zig");
 const Seat = @import("Seat.zig");
 
@@ -34,19 +34,14 @@ pub fn get_all_ids(L: *zlua.Lua) i32 {
         const output: *Output = @ptrCast(@alignCast(o.output.data.?));
         if (!output.wlr_output.enabled) continue;
 
-        // Only search the content and fullscreen layers for views
-        const layers = [_]*wlr.SceneTree{ output.layers.content, output.layers.top, };
-        for(layers) |layer| {
-            var view_it: SceneNode.Iterator(.{}) = .fromSceneTree(layer);
+        var it = server.views.iterator(.forward);
+        while (it.next()) |view| {
+            if (view.output == null or view.output.? != output) continue;
 
-            while (view_it.next()) |node_data| {
-                if (node_data.* != .view) continue;
-
-                L.pushInteger(@intCast(index));
-                L.pushInteger(@intCast(node_data.view.id));
-                L.setTable(-3);
-                index += 1;
-            }
+            L.pushInteger(@intCast(index));
+            L.pushInteger(@intCast(view.id));
+            L.setTable(-3);
+            index += 1;
         }
     }
 
@@ -59,8 +54,8 @@ pub fn get_all_ids(L: *zlua.Lua) i32 {
 /// ---@field width number?
 /// ---@field height number?
 
-/// ---Position and size the view. Size includes borders and position 
-/// ---is relative to the top left of the view's output. 
+/// ---Position and size the view. Size includes borders and position
+/// ---is relative to the top left of the view's output.
 /// ---Requires an "apply" to see effects, see `mez.view.apply()`
 /// ---@param view_id view_id|`0` 0 maps to focused view
 /// ---@param geometry Box Nil dimensions map to current dimensions
@@ -256,7 +251,7 @@ pub fn get_resizing(L: *zlua.Lua) i32 {
 /// ---@param mode "server_side", "client_side" or "none"
 pub fn set_decoration_mode(L: *zlua.Lua) i32 {
     const view_id = LuaUtils.coerceInteger(u64, L.checkInteger(1)) catch view_id_err(L);
-    if(!L.isString(2)) { 
+    if(!L.isString(2)) {
         L.raiseErrorStr("argument 2 must be a string", .{});
     }
 
@@ -536,7 +531,7 @@ pub fn at_xy(L: *zlua.Lua) i32 {
     }
 
     // convert to output relative coordinates
-    const surface = output.surfaceAt(
+    const surface_result = output.surfaceAt(
         @floatFromInt(x - output_x),
         @floatFromInt(y - output_y)
     ) orelse {
@@ -544,6 +539,17 @@ pub fn at_xy(L: *zlua.Lua) i32 {
         return 1;
     };
 
-    L.pushInteger(@intCast(surface.surface_snd.view.id));
+    const view = if (Root.toplevelFromSurface(surface_result.surface)) |top| switch (top) {
+        .view => |v| v,
+        else => {
+            L.pushNil();
+            return 1;
+        },
+    } else {
+        L.pushNil();
+        return 1;
+    };
+
+    L.pushInteger(@intCast(view.id));
     return 1;
 }

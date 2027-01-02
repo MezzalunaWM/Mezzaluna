@@ -10,7 +10,6 @@ const utils = @import("../utils.zig");
 const Output = @import("../Output.zig");
 const LuaUtils = @import("LuaUtils.zig");
 const Seat = @import("Seat.zig");
-const SceneNode = @import("../SceneNode.zig");
 
 const server = &@import("../main.zig").server;
 const gpa = &@import("../main.zig").gpa;
@@ -64,17 +63,14 @@ pub fn get_views(L: *zlua.Lua) i32 {
     var index: i32 = 1;
     L.newTable();
 
-    const layers = [_]*wlr.SceneTree{ output.?.layers.content, output.?.layers.top, };
-    for(layers) |layer| {
-        var iter: SceneNode.Iterator(.{}) = .fromSceneTree(layer);
-        while (iter.next()) |node_data| {
-            if (node_data.* != .view) continue;
+    var it = server.views.iterator(.forward);
+    while (it.next()) |view| {
+        if (view.output == null or view.output.? != output) continue;
 
-            L.pushInteger(@intCast(index));
-            L.pushInteger(@intCast(node_data.view.id));
-            L.setTable(-3);
-            index += 1;
-        }
+        L.pushInteger(@intCast(index));
+        L.pushInteger(@intCast(view.id));
+        L.setTable(-3);
+        index += 1;
     }
 
     return 1;

@@ -9,12 +9,9 @@ const utils = @import("utils.zig");
 const Output = @import("Output.zig");
 const View = @import("View.zig");
 const LayerSurface = @import("LayerSurface.zig");
-const SceneNode = @import("SceneNode.zig");
 
 const server = &@import("main.zig").server;
 const log = std.log.scoped(.Root);
-
-scene_node_data: SceneNode.Data,
 
 pending_views: u32,
 pending_state_dirty: bool,
@@ -23,7 +20,6 @@ scene: *wlr.Scene,
 scene_output_layout: *wlr.SceneOutputLayout,
 
 hidden_tree: *wlr.SceneTree,
-hidden_tree_scene_node_data: SceneNode.Data,
 output_layout: *wlr.OutputLayout,
 
 pub fn init(self: *Root) void {
@@ -39,23 +35,14 @@ pub fn init(self: *Root) void {
 
     self.* = .{
         .scene = scene,
-        .scene_node_data = .{ .root = self },
         .scene_output_layout = try scene.attachOutputLayout(output_layout),
-
         .hidden_tree = try scene.tree.createSceneTree(),
-        .hidden_tree_scene_node_data = .{ .hidden_tree = self.hidden_tree },
-
         .output_layout = output_layout,
-
         .pending_views = 0,
         .pending_state_dirty = false,
     };
 
-    self.hidden_tree.node.data = &self.hidden_tree_scene_node_data;
-
     if (server.linux_dmabuf) |dmabuf| self.scene.setLinuxDmabufV1(dmabuf);
-
-    self.scene.tree.node.data = &self.scene_node_data;
 }
 
 pub fn deinit(self: *Root) void {
@@ -92,32 +79,45 @@ pub fn configureOutputs(self: *const Root) void {
     server.output_manager.setConfiguration(config);
 }
 
-// Search output_layout's outputs, and each outputs views
-pub fn viewById(self: *Root, id: u64) ?*View {
-    // Check all hidden children
-    var hidden_it: SceneNode.Iterator(.{}) = .fromSceneTree(self.hidden_tree);
-    while(hidden_it.next()) |data| {
-        std.debug.assert(data.* == .view);
+// adapted from dwl
+pub fn toplevelFromSurface(surface: *wlr.Surface) ?union(enum) { layersurface: *LayerSurface, view: *View } {
+    const root_surface = wlr.Surface.getRootSurface(surface);
 
-        if(data.view.id == id) return data.view;
+    var xdg_surface = wlr.XdgSurface.tryFromWlrSurface(root_surface);
+    if (wlr.LayerSurfaceV1.tryFromWlrSurface(root_surface)) |ls| {
+        return .{ .layersurface = @alignCast(@ptrCast(ls.data)) };
     }
 
-    var output_it = self.output_layout.outputs.iterator(.forward);
-    while(output_it.next()) |o| {
-        std.debug.assert(o.output.data != null);
-        const output: *Output = @ptrCast(@alignCast(o.output.data));
+    if (xdg_surface) |xs| {
+        switch (xs.role) {
+            .toplevel => {
+                const view: *View = @ptrCast(@alignCast(xs.data));
+                return .{ .view = view };
+            },
+            .popup => {
+                if (xs.popups.first() == null or xs.popups.first().?.parent == null) {
+                    return null;
+                }
 
-        const layers = [_]*wlr.SceneTree{ output.layers.content, output.layers.top };
-        for(layers) |layer| {
-            var view_it: SceneNode.Iterator(.{}) = .fromSceneTree(layer);
+                const tmp_xdg_surface = wlr.XdgSurface.tryFromWlrSurface(
+                    xs.popups.first().?.parent.?
+                ) orelse return toplevelFromSurface(xs.popups.first().?.parent.?);
 
-            while(view_it.next()) |data| {
-                if (data.* != .view) continue;
-
-                if(data.view.id == id) return data.view;
-            }
+                xdg_surface = tmp_xdg_surface;
+            },
+            .none => return null,
         }
     }
+
+    return null;
+}
+
+// Search output_layout's outputs, and each outputs views
+pub fn viewById(self: *Root, id: u64) ?*View {
+    _ = self;
+
+    var it = server.views.iterator(.forward);
+    while (it.next()) |view| if (view.id == id) return view;
 
     return null;
 }
@@ -134,6 +134,17 @@ pub fn outputById(self: *Root, id: u64) ?*Output {
     return null;
 }
 
+pub fn outputFromLayerTree(self: *Root, tree: *wlr.SceneTree) ?*Output {
+    var it = self.output_layout.outputs.iterator(.forward);
+    while (it.next()) |o| {
+        const output: *Output = @ptrCast(@alignCast(o.output.data));
+        inline for (@typeInfo(@TypeOf(output.layers)).@"struct".fields) |field| {
+            if (tree == @field(output.layers, field.name)) return output;
+        }
+    }
+    return null;
+}
+
 pub fn applyPending(self: *Root) void {
     // Check if state is already sending and come back to new pending later
     if (self.pending_views > 0) {
@@ -143,26 +154,9 @@ pub fn applyPending(self: *Root) void {
 
     self.pending_views = 0;
 
-    var hidden_it: SceneNode.Iterator(.{}) = .fromSceneTree(self.hidden_tree);
-    while(hidden_it.next()) |data| {
-        std.debug.assert(data.* == .view);
-        data.view.applyPending();
-    }
-
-    var output_it = self.output_layout.outputs.safeIterator(.forward);
-    while(output_it.next()) |o| {
-        std.debug.assert(o.output.data != null);
-        const output: *Output = @ptrCast(@alignCast(o.output.data.?));
-
-        const layers = [_]*wlr.SceneTree{ output.layers.content, output.layers.top };
-        for(layers) |layer| {
-            var view_it: SceneNode.Iterator(.{}) = .fromSceneTree(layer);
-            while(view_it.next()) |data| {
-                if (data.* != .view) continue;
-
-                data.view.applyPending();
-            }
-        }
+    var it = server.views.safeIterator(.forward);
+    while (it.next()) |view| {
+        view.applyPending();
     }
 
     // Apply sending if no configures were sent
@@ -174,27 +168,9 @@ pub fn applyPending(self: *Root) void {
 // If a view is moved from one scene tree to a "later" scene tree
 // it will applyPending twice. The second call should do nothing
 pub fn applySending(self: *Root) void {
-    var hidden_it: SceneNode.Iterator(.{ .safe = true }) = .fromSceneTree(self.hidden_tree);
-    while(hidden_it.next()) |data| {
-        std.debug.assert(data.* == .view);
-        data.view.applySending();
-    }
-
-    var output_it = self.output_layout.outputs.iterator(.forward);
-    while(output_it.next()) |o| {
-        std.debug.assert(o.output.data != null);
-        const output: *Output = @ptrCast(@alignCast(o.output.data.?));
-
-        const layers = [_]*wlr.SceneTree{ output.layers.content, output.layers.top };
-        for(layers) |layer| {
-            var view_it: SceneNode.Iterator(.{ .safe = true }) = .fromSceneTree(layer);
-
-            while(view_it.next()) |data| {
-                if (data.* != .view) continue;
-
-                data.view.applySending();
-            }
-        }
+    var it = server.views.safeIterator(.forward);
+    while (it.next()) |view| {
+        view.applySending();
     }
 
     // Take care of state that was made pending while handling other sending state

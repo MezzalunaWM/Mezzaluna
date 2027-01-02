@@ -18,7 +18,6 @@ const Async = @import("lua/Async.zig");
 const Popup = @import("Popup.zig");
 const RemoteLua = @import("RemoteLua.zig");
 const RemoteLuaManager = @import("RemoteLuaManager.zig");
-const SceneNode = @import("SceneNode.zig");
 const PointerConstraint = @import("PointerConstraint.zig");
 const InputDevice = @import("input_device.zig").InputDevice;
 
@@ -42,6 +41,9 @@ idle_notifier: *IdleNotifier,
 allocator: *wlr.Allocator,
 root: Root,
 seats: wl.list.Head(Seat, .link),
+outputs: wl.list.Head(Output, .link),
+layer_surfaces: wl.list.Head(LayerSurface, .link),
+views: wl.list.Head(View, .link),
 
 virtual_pointer_manager: *wlr.VirtualPointerManagerV1,
 virtual_keyboard_manager: *wlr.VirtualKeyboardManagerV1,
@@ -68,7 +70,6 @@ new_input: wl.Listener(*wlr.InputDevice) = .init(handleNewInput),
 new_output: wl.Listener(*wlr.Output) = .init(handleNewOutput),
 // backend.events.destroy
 new_xdg_toplevel: wl.Listener(*wlr.XdgToplevel) = .init(handleNewXdgToplevel),
-new_xdg_popup: wl.Listener(*wlr.XdgPopup) = .init(handleNewXdgPopup),
 new_xdg_toplevel_decoration: wl.Listener(*wlr.XdgToplevelDecorationV1) = .init(handleNewXdgToplevelDecoration),
 new_layer_surface: wl.Listener(*wlr.LayerSurfaceV1) = .init(handleNewLayerSurface),
 request_activate: wl.Listener(*wlr.XdgActivationV1.event.RequestActivate) = .init(handleRequestActivate),
@@ -123,6 +124,9 @@ pub fn init(self: *Server) void {
         },
         .root = undefined,
         .seats = undefined,
+        .outputs = undefined,
+        .views = undefined,
+        .layer_surfaces = undefined,
         .drm_lease_manager = wlr.DrmLeaseManagerV1.create(self.wl_server, self.backend),
 
         // additional wayland protocols
@@ -176,6 +180,11 @@ pub fn init(self: *Server) void {
     self.seats.init();
     self.seats.append(try Seat.init("default"));
 
+    // create some lists
+    self.outputs.init();
+    self.views.init();
+    self.layer_surfaces.init();
+
     _ = try wlr.Fixes.create(self.wl_server, 1);
     _ = try wlr.Subcompositor.create(self.wl_server);
     _ = try wlr.DataDeviceManager.create(self.wl_server);
@@ -195,7 +204,6 @@ pub fn init(self: *Server) void {
     self.backend.events.new_input.add(&self.new_input);
     self.backend.events.new_output.add(&self.new_output);
     self.xdg_shell.events.new_toplevel.add(&self.new_xdg_toplevel);
-    self.xdg_shell.events.new_popup.add(&self.new_xdg_popup);
     self.xdg_toplevel_decoration_manager.events.new_toplevel_decoration.add(&self.new_xdg_toplevel_decoration);
     self.layer_shell.events.new_surface.add(&self.new_layer_surface);
     self.xdg_activation.events.request_activate.add(&self.request_activate);
@@ -222,7 +230,6 @@ pub fn deinit(self: *Server) noreturn {
     self.new_input.link.remove();
     self.new_output.link.remove();
     self.new_xdg_toplevel.link.remove();
-    self.new_xdg_popup.link.remove();
     self.new_xdg_toplevel_decoration.link.remove();
     self.new_layer_surface.link.remove();
     self.new_idle_inhibitor.link.remove();
@@ -299,8 +306,9 @@ fn handleNewOutput(listener: *wl.Listener(*wlr.Output), wlr_output: *wlr.Output)
     output.arrangeLayers();
 }
 
-fn handleNewXdgToplevel(_: *wl.Listener(*wlr.XdgToplevel), xdg_toplevel: *wlr.XdgToplevel) void {
-    _ = View.init(xdg_toplevel);
+fn handleNewXdgToplevel(listener: *wl.Listener(*wlr.XdgToplevel), xdg_toplevel: *wlr.XdgToplevel) void {
+    const self: *Server = @fieldParentPtr("new_xdg_toplevel", listener);
+    self.views.append(View.init(xdg_toplevel));
 }
 
 fn handleNewXdgToplevelDecoration(listener: *wl.Listener(*wlr.XdgToplevelDecorationV1), decoration: *wlr.XdgToplevelDecorationV1) void {
@@ -309,10 +317,6 @@ fn handleNewXdgToplevelDecoration(listener: *wl.Listener(*wlr.XdgToplevelDecorat
     if (self.root.viewById(@intFromPtr(decoration.toplevel))) |view| {
         view.xdg_toplevel_decoration = decoration;
     }
-}
-
-fn handleNewXdgPopup(_: *wl.Listener(*wlr.XdgPopup), _: *wlr.XdgPopup) void {
-    log.debug("Unimplemented Server.handleNewXdgPopup\n", .{});
 }
 
 fn handleNewLayerSurface(listener: *wl.Listener(*wlr.LayerSurfaceV1), layer_surface: *wlr.LayerSurfaceV1) void {
@@ -328,7 +332,7 @@ fn handleNewLayerSurface(listener: *wl.Listener(*wlr.LayerSurfaceV1), layer_surf
         layer_surface.output = self.getDefaultSeat().focused_output.?.wlr_output;
     }
 
-    _ = LayerSurface.init(layer_surface);
+    self.layer_surfaces.append(LayerSurface.init(layer_surface));
 }
 
 fn handleRequestActivate(
@@ -337,22 +341,21 @@ fn handleRequestActivate(
 ) void {
     const self: *Server = @fieldParentPtr("request_activate", listener);
 
-    if (event.surface.data == null) return;
-    const scene_node_data: *SceneNode.Data = @ptrCast(@alignCast(event.surface.data.?));
+    if (Root.toplevelFromSurface(event.surface)) |top| switch (top) {
+        .view => |v| {
+            if (self.getDefaultSeat().focused_output) |output| {
 
-    if (scene_node_data.* == .view) {
-        if (self.getDefaultSeat().focused_output) |output| {
-
-            // If an enabled fullscreen view exists, ignore the activation
-            if (output.getEnabledFullscreen()) |view| {
-                self.getDefaultSeat().focusSurface(.{ .view = view });
-                return;
+                // If an enabled fullscreen view exists, ignore the activation
+                if (output.getEnabledFullscreen()) |view| {
+                    self.getDefaultSeat().focusSurface(.{ .view = view });
+                    return;
+                }
             }
-        }
-        self.getDefaultSeat().focusSurface(.{ .view = scene_node_data.view });
-    } else {
-        log.warn("Ignoring request to activate non-view", .{});
-    }
+            self.getDefaultSeat().focusSurface(.{ .view = v });
+        },
+        else => log.warn("Ignoring request to activate non-view", .{})
+    };
+    if (event.surface.data == null) return;
 }
 
 fn handleNewVirtualPointer(
